@@ -175,29 +175,41 @@ mf_git_detectar_deploy_branch() {
 
 # Branch de atualização “produto”: prefere main (não segue HEAD local nem branches extras como escala).
 # Fallback: MULTI100-OFICIAL-u21, master.
+# git wrapper local: evita "dubious ownership" quando o cwd é /home/deploy/* e o caller é root.
+mf_git_cwd() {
+  local root
+  root=$(pwd -P 2>/dev/null || pwd)
+  git -c "safe.directory=${root}" -c "safe.directory=*" "$@"
+}
+
 mf_git_detectar_branch_atualizacao() {
-  if git show-ref --verify --quiet refs/remotes/origin/main; then
+  if mf_git_cwd show-ref --verify --quiet refs/remotes/origin/main; then
     printf '%s\n' main
-  elif git show-ref --verify --quiet refs/remotes/origin/MULTI100-OFICIAL-u21; then
+  elif mf_git_cwd show-ref --verify --quiet refs/remotes/origin/MULTI100-OFICIAL-u21; then
     printf '%s\n' MULTI100-OFICIAL-u21
-  elif git show-ref --verify --quiet refs/remotes/origin/master; then
+  elif mf_git_cwd show-ref --verify --quiet refs/remotes/origin/master; then
     printf '%s\n' master
   fi
 }
 
 # Garante refs remotas de deploy após fetch (clone parcial / branch nova não remove a necessidade da main).
 mf_git_fetch_branches_deploy() {
-  git fetch origin --prune 2>/dev/null || git fetch origin || return 1
-  git fetch origin main:refs/remotes/origin/main 2>/dev/null || true
-  git fetch origin MULTI100-OFICIAL-u21:refs/remotes/origin/MULTI100-OFICIAL-u21 2>/dev/null || true
-  git fetch origin master:refs/remotes/origin/master 2>/dev/null || true
+  mf_git_cwd fetch origin --prune 2>/dev/null || mf_git_cwd fetch origin || return 1
+  mf_git_cwd fetch origin main:refs/remotes/origin/main 2>/dev/null || true
+  mf_git_cwd fetch origin MULTI100-OFICIAL-u21:refs/remotes/origin/MULTI100-OFICIAL-u21 2>/dev/null || true
+  mf_git_cwd fetch origin master:refs/remotes/origin/master 2>/dev/null || true
   return 0
 }
 
 # Sincroniza o repo da app para a branch de atualização (main por padrão). Não segue escala/HEAD.
+# Preferir chamar via mf_git_sincronizar_branch_atualizacao_como_deploy (ownership correto).
 mf_git_sincronizar_branch_atualizacao() {
   local branch=""
+  local root
+  root=$(pwd -P 2>/dev/null || pwd)
   mf_git_desabilitar_prompt 2>/dev/null || true
+  # Preventivo se ainda rodando como root em /home/deploy/*
+  git config --global --add safe.directory "${root}" 2>/dev/null || true
   mf_git_fetch_branches_deploy || return 1
   branch=$(mf_git_detectar_branch_atualizacao)
   if [ -z "$branch" ]; then
@@ -205,9 +217,58 @@ mf_git_sincronizar_branch_atualizacao() {
     return 1
   fi
   echo " >> Git: sincronizando origin/${branch} (atualização — não usa branch escala/HEAD local)"
-  git checkout -B "${branch}" "origin/${branch}" || return 1
-  git reset --hard "origin/${branch}" || return 1
+  mf_git_cwd checkout -B "${branch}" "origin/${branch}" || return 1
+  mf_git_cwd reset --hard "origin/${branch}" || return 1
   return 0
+}
+
+# Roda mf_git_sincronizar_branch_atualizacao como usuário deploy (evita dubious ownership).
+# $1 = app_root (ex.: /home/deploy/oabsoluto). Opcional $2 = path da lib git_sincronizar_repositorio.sh.
+mf_git_sincronizar_branch_atualizacao_como_deploy() {
+  local app_root="${1:-}"
+  local sync_src="${2:-${_MF_GIT_SYNC_SH:-}}"
+  local sync_for_deploy=""
+  local sync_tmp=""
+  local rc=0
+
+  [ -n "$app_root" ] && [ -d "${app_root}/.git" ] || {
+    echo "ERRO: app_root inválido para sync como deploy: ${app_root}"
+    return 1
+  }
+
+  git config --global --add safe.directory "${app_root}" 2>/dev/null || true
+
+  if [ -n "$sync_src" ] && [ -f "$sync_src" ]; then
+    sync_for_deploy=$(mf_git_sync_sh_legivel_deploy "$sync_src" 2>/dev/null || printf '%s\n' "$sync_src")
+    case "$sync_for_deploy" in
+      /tmp/mf_git_sync_*) sync_tmp="$sync_for_deploy" ;;
+    esac
+  else
+    echo "ERRO: lib git_sincronizar_repositorio.sh não encontrada para sync como deploy."
+    return 1
+  fi
+
+  set +e
+  sudo -u deploy env \
+    GIT_TERMINAL_PROMPT=0 \
+    GIT_ASKPASS=true \
+    SSH_ASKPASS=true \
+    bash -c "
+      set +e
+      cd $(printf '%q' "$app_root") || exit 1
+      # shellcheck source=/dev/null
+      . $(printf '%q' "$sync_for_deploy") || exit 1
+      if ! type mf_git_sincronizar_branch_atualizacao >/dev/null 2>&1; then
+        echo 'ERRO: mf_git_sincronizar_branch_atualizacao não definida após source.'
+        exit 1
+      fi
+      mf_git_sincronizar_branch_atualizacao
+      exit \$?
+    "
+  rc=$?
+  set -e
+  rm -f "$sync_tmp" 2>/dev/null || true
+  return "$rc"
 }
 
 # Evita hang: git pedindo usuário/senha dentro de heredoc sem TTY.

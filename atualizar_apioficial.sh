@@ -206,10 +206,14 @@ atualizar_codigo_apioficial() {
       . "${INSTALADOR_DIR}/tools/git_sincronizar_repositorio.sh"
     fi
     printf "${WHITE} >> Sincronizando repositório da app (branch main / deploy)...\n"
-    if type mf_git_sincronizar_branch_atualizacao >/dev/null 2>&1; then
-      ( cd "/home/deploy/${empresa}" && mf_git_sincronizar_branch_atualizacao ) || trata_erro "git_sync_main_api_oficial"
+    # Nunca rodar git como root em /home/deploy/* (dubious ownership).
+    git config --global --add safe.directory "/home/deploy/${empresa}" 2>/dev/null || true
+    if type mf_git_sincronizar_branch_atualizacao_como_deploy >/dev/null 2>&1; then
+      mf_git_sincronizar_branch_atualizacao_como_deploy "/home/deploy/${empresa}" \
+        "${INSTALADOR_DIR}/tools/git_sincronizar_repositorio.sh" \
+        || trata_erro "git_sync_main_api_oficial"
     else
-      sudo -u deploy bash -c "cd /home/deploy/${empresa} && git fetch origin --prune && (git fetch origin main:refs/remotes/origin/main || true) && git checkout -B main origin/main && git reset --hard origin/main" \
+      sudo -u deploy bash -c "cd /home/deploy/${empresa} && git -c safe.directory=/home/deploy/${empresa} fetch origin --prune && (git -c safe.directory=/home/deploy/${empresa} fetch origin main:refs/remotes/origin/main || true) && git -c safe.directory=/home/deploy/${empresa} checkout -B main origin/main && git -c safe.directory=/home/deploy/${empresa} reset --hard origin/main" \
         || trata_erro "git_sync_main_api_oficial"
     fi
 
